@@ -27,6 +27,8 @@ type LaunchdRestartTarget = {
 
 const START_AFTER_EXIT_PRINT_RETRY_COUNT = 15;
 const START_AFTER_EXIT_PRINT_RETRY_DELAY_SECONDS = 0.2;
+const RELOAD_BOOTSTRAP_RETRY_COUNT = 20;
+const RELOAD_BOOTSTRAP_RETRY_DELAY_SECONDS = 0.5;
 
 type LaunchdRestartLogEnv = {
   HOME?: string;
@@ -144,8 +146,10 @@ exit "$status"
     // launchd's already-loaded stdout/stderr/stdin paths.
     // After bootout we poll until launchd finishes the async unload before
     // re-bootstrapping to avoid EIO (Bootstrap failed: 5) from the race.
-    // If bootstrap still fails, kickstart -k as a fallback to keep the service
-    // alive rather than leaving it deregistered.
+    // A failed bootstrap can leave the job deregistered, where kickstart cannot
+    // recover it. Retry bootstrap for a bounded window. If launchd registered
+    // the job despite returning an error, print confirms that unusual state and
+    // kickstart refreshes the live process.
     const bootoutWaitLoop = `bootout_wait_count="${START_AFTER_EXIT_PRINT_RETRY_COUNT}"
 while [ "$bootout_wait_count" -gt 0 ]; do
   if ! launchctl print "$service_target" >/dev/null 2>&1; then
@@ -159,17 +163,31 @@ done
 domain="$2"
 plist_path="$3"
 ${waitForCallerPid}
-status=0
-launchctl enable "$service_target"
+status=1
 launchctl bootout "$service_target" >/dev/null 2>&1 || true
 ${bootoutWaitLoop}
-if launchctl bootstrap "$domain" "$plist_path"; then
-  status=0
-else
-  status=$?
-  launchctl kickstart -k "$service_target"
-  status=$?
-fi
+bootstrap_retry_count="${RELOAD_BOOTSTRAP_RETRY_COUNT}"
+while [ "$bootstrap_retry_count" -gt 0 ]; do
+  launchctl enable "$service_target"
+  if launchctl bootstrap "$domain" "$plist_path"; then
+    status=0
+    break
+  else
+    status=$?
+  fi
+  if launchctl print "$service_target" >/dev/null 2>&1; then
+    if launchctl kickstart -k "$service_target"; then
+      status=0
+    else
+      status=$?
+    fi
+    break
+  fi
+  bootstrap_retry_count=$((bootstrap_retry_count - 1))
+  if [ "$bootstrap_retry_count" -gt 0 ]; then
+    sleep ${RELOAD_BOOTSTRAP_RETRY_DELAY_SECONDS}
+  fi
+done
 if [ "$status" -eq 0 ]; then
   printf '[%s] openclaw restart done source=launchd-handoff mode=${mode}\\n' "$(date -u +%FT%TZ)" >&2
 else
